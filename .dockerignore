@@ -1,0 +1,11 @@
+.git
+.claude
+data
+data-dev
+deploy
+tools
+node_modules
+*.env
+README.md
+Dockerfile
+docker-compose.yml

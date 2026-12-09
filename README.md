@@ -17,7 +17,31 @@ node tools/dev.js
 
 Abre http://localhost:5173. El PIN es `1234` y los datos se guardan en `data-dev/`.
 
-## Instalar en Hetzner (Ubuntu 24.04)
+## Desplegar con Coolify
+
+1. En Coolify, ve a **+ New Resource**, elige este repositorio de GitHub y la rama `main`.
+2. **Build Pack**: `Docker Compose`. El archivo es `/docker-compose.yml`.
+3. En **Environment Variables**, define `CIERRE_PIN` con el PIN del local (mínimo 4 caracteres).
+4. En el servicio `cierre`, pon tu dominio en **Domains** (p. ej. `https://cierre.tudominio.com`). El dominio tiene que tener un registro DNS **A** que apunte a la IP del servidor. Coolify pone el HTTPS solo.
+5. Pulsa **Deploy**.
+
+También vale el Build Pack `Dockerfile`. En ese caso, pon el puerto `8080` y añade a mano un volumen persistente montado en `/data`.
+
+**Datos**: todo está en el volumen `cierre-data`, montado en `/data`:
+
+| Qué | Dónde |
+| --- | --- |
+| Base de datos | `/data/cierre.db` |
+| Fotos | `/data/fotos/AAAA-MM/` |
+| Copias diarias de la base de datos | `/data/backups/` (se guardan 30 días; se cambia con `BACKUP_KEEP_DAYS`) |
+
+El volumen se conserva entre despliegues. **No borres el recurso en Coolify marcando la opción de borrar volúmenes**: se perderían todas las fotos y el historial.
+
+**Copias de seguridad**: las copias diarias de `/data/backups` están en el mismo disco que los datos. Activa también las **Backups de Hetzner** en la consola (*Server → Backups*). Así, si el servidor falla, se puede recuperar todo, fotos incluidas.
+
+**Actualizar**: haz push a `main` y pulsa *Redeploy* en Coolify (o activa el despliegue automático por webhook).
+
+## Instalar en Hetzner sin Coolify (Ubuntu 24.04)
 
 Necesitas un dominio o subdominio con un registro DNS **A** que apunte a la IP del servidor (p. ej. `cierre.tudominio.com`).
 

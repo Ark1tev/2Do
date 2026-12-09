@@ -405,6 +405,10 @@ const server = http.createServer(async (req, res) => {
   res.setHeader('Referrer-Policy', 'same-origin');
   try {
     const url = new URL(req.url, 'http://localhost');
+    if (url.pathname === '/healthz') {
+      db.prepare('SELECT 1').get();
+      return send(res, 200, 'ok');
+    }
     if (url.pathname.startsWith('/api/')) return await handleApi(req, res, url);
     if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, 'Método no permitido');
     return serveStatic(req, res, url.pathname);
@@ -416,6 +420,44 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+/* -------------------------------- copias -------------------------------- */
+
+// Una copia diaria de la base de datos en DATA_DIR/backups (las fotos ya son
+// archivos en el mismo volumen). BACKUP_KEEP_DAYS=0 la desactiva.
+const BACKUP_DIR = path.join(DATA_DIR, 'backups');
+const BACKUP_KEEP_DAYS = Number(process.env.BACKUP_KEEP_DAYS ?? 30);
+
+function backupDb() {
+  if (!BACKUP_KEEP_DAYS) return;
+  try {
+    fs.mkdirSync(BACKUP_DIR, { recursive: true });
+    const name = `cierre-${new Date().toISOString().slice(0, 10)}.db`;
+    const file = path.join(BACKUP_DIR, name);
+    if (!fs.existsSync(file)) {
+      db.exec(`VACUUM INTO '${file.replace(/'/g, "''")}'`);
+      console.log(`Copia de seguridad: ${name}`);
+    }
+    const limit = Date.now() - BACKUP_KEEP_DAYS * 864e5;
+    for (const f of fs.readdirSync(BACKUP_DIR)) {
+      const full = path.join(BACKUP_DIR, f);
+      if (/^cierre-\d{4}-\d{2}-\d{2}\.db$/.test(f) && fs.statSync(full).mtimeMs < limit) fs.unlinkSync(full);
+    }
+  } catch (e) {
+    console.error('Copia de seguridad fallida', e);
+  }
+}
+
 q.sessPurge.run(Date.now() - SESSION_DAYS * 86400e3, PIN_TAG);
 getItems();
+backupDb();
+setInterval(backupDb, 3600e3);
+
+// Docker detiene el contenedor con SIGTERM: cerrar limpio para no dejar la base de datos a medias.
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, () => {
+    server.close();
+    try { db.close(); } catch { /* ya cerrada */ }
+    process.exit(0);
+  });
+}
 server.listen(PORT, HOST, () => console.log(`Cierre escuchando en http://${HOST}:${PORT} · datos en ${DATA_DIR}`));

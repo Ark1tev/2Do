@@ -1,0 +1,19 @@
+# Despliegue con Coolify (Build Pack: Docker Compose).
+# Coolify asigna el dominio y el HTTPS: no hace falta publicar puertos.
+services:
+  cierre:
+    build: .
+    restart: unless-stopped
+    environment:
+      # Coolify crea la URL pública y la enruta al puerto 8080 del contenedor.
+      - SERVICE_FQDN_CIERRE_8080
+      # PIN del local: rellénalo en la pestaña "Environment Variables" de Coolify.
+      - CIERRE_PIN=${CIERRE_PIN:?Define CIERRE_PIN}
+      - BACKUP_KEEP_DAYS=${BACKUP_KEEP_DAYS:-30}
+    volumes:
+      - cierre-data:/data
+    expose:
+      - "8080"
+
+volumes:
+  cierre-data:
