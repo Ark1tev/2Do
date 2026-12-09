@@ -8,7 +8,8 @@ services:
       # Coolify crea la URL pública y la enruta al puerto 8080 del contenedor.
       - SERVICE_FQDN_CIERRE_8080
       # PIN del local: rellénalo en la pestaña "Environment Variables" de Coolify.
-      - CIERRE_PIN=${CIERRE_PIN:?Define CIERRE_PIN}
+      # Si falta, el servidor no arranca y lo dice en los logs.
+      - CIERRE_PIN=${CIERRE_PIN}
       - BACKUP_KEEP_DAYS=${BACKUP_KEEP_DAYS:-30}
     volumes:
       - cierre-data:/data
