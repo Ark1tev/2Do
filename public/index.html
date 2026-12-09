@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Cierre</title>
+  <meta name="description" content="Checklist de cierre del local con fotos de evidencia">
+  <meta name="theme-color" content="#d9402b">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Cierre">
+  <meta name="format-detection" content="telephone=no">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="apple-touch-icon" href="icons/icon-180.png">
+  <link rel="icon" type="image/png" href="icons/icon-192.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <button class="back" id="back" hidden aria-label="Volver">
+        <svg viewBox="0 0 24 24" width="24" height="24"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div class="titles">
+        <h1 id="title">Cierre</h1>
+        <p id="subtitle"></p>
+      </div>
+      <span class="sync" id="sync" hidden></span>
+    </div>
+  </header>
+
+  <main id="main" aria-live="polite"></main>
+
+  <nav class="tabbar" aria-label="Secciones">
+    <button data-tab="hoy" class="active">
+      <svg viewBox="0 0 24 24"><path d="M9 11l3 3 8-8" /><path d="M20 12v6a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h9" /></svg>
+      <span>Hoy</span>
+    </button>
+    <button data-tab="historial">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5" /><path d="M12 7.5V12l3 2" /></svg>
+      <span>Historial</span>
+    </button>
+    <button data-tab="ajustes">
+      <svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h4M12 17h8" /><circle cx="16" cy="7" r="2.2" /><circle cx="10" cy="17" r="2.2" /></svg>
+      <span>Ajustes</span>
+    </button>
+  </nav>
+
+  <input type="file" id="photoInput" accept="image/*" capture="environment" hidden>
+
+  <div class="sheet-backdrop" id="sheet" hidden>
+    <div class="sheet" role="dialog" aria-modal="true" id="sheetBody"></div>
+  </div>
+
+  <div class="viewer" id="viewer" hidden>
+    <img id="viewerImg" alt="Foto de evidencia">
+    <div class="viewer-bar">
+      <span id="viewerCaption"></span>
+      <div class="viewer-actions">
+        <button id="viewerDelete" class="btn danger small">Borrar</button>
+        <button id="viewerClose" class="btn small">Cerrar</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" hidden></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

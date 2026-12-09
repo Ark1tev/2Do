@@ -1,0 +1,421 @@
+'use strict';
+/* =========================================================================
+   Servidor de "Cierre": sirve la app y guarda los cierres.
+   - Datos en SQLite (node:sqlite, incluido en Node 22.5+). Sin dependencias.
+   - Fotos como archivos .jpg en DATA_DIR/fotos/AAAA-MM/.
+   - Acceso con el PIN del local (variable CIERRE_PIN).
+   ========================================================================= */
+
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { DatabaseSync } = require('node:sqlite');
+
+const PORT = Number(process.env.PORT) || 8080;
+const HOST = process.env.HOST || '127.0.0.1';
+const PIN = process.env.CIERRE_PIN || '';
+const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, '..', 'data'));
+const PHOTO_DIR = path.join(DATA_DIR, 'fotos');
+const PUBLIC_DIR = path.join(__dirname, '..', 'public');
+const COOKIE_SECURE = process.env.COOKIE_SECURE !== '0';
+const TRUST_PROXY = process.env.TRUST_PROXY !== '0';
+const SESSION_DAYS = 365;
+const MAX_PHOTO_BYTES = 8 * 1024 * 1024;
+const MAX_JSON_BYTES = 256 * 1024;
+
+if (PIN.length < 4) {
+  console.error('Falta CIERRE_PIN (mínimo 4 caracteres). Ej: CIERRE_PIN=4821 node server/server.js');
+  process.exit(1);
+}
+// Si cambias el PIN, las sesiones antiguas dejan de valer.
+const PIN_TAG = crypto.createHash('sha256').update('cierre:' + PIN).digest('hex').slice(0, 16);
+
+const DEFAULT_ITEMS = [
+  ['Horno apagado', true],
+  ['Gas cerrado', true],
+  ['Freidora y planchas apagadas', false],
+  ['Cámaras y neveras cerradas', false],
+  ['Basuras sacadas', false],
+  ['Motos guardadas', false],
+  ['Caja cuadrada y guardada', false],
+  ['Luces apagadas', false],
+  ['Puertas y persiana cerradas', true],
+  ['Alarma activada', false],
+];
+
+/* ------------------------------ base de datos ------------------------------ */
+
+fs.mkdirSync(PHOTO_DIR, { recursive: true });
+const db = new DatabaseSync(path.join(DATA_DIR, 'cierre.db'));
+db.exec(`
+  PRAGMA journal_mode = WAL;
+  PRAGMA busy_timeout = 5000;
+  CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, pin_tag TEXT, name TEXT, created_at INTEGER, last_seen INTEGER);
+  CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT);
+  CREATE TABLE IF NOT EXISTS days (
+    date TEXT PRIMARY KEY, items TEXT NOT NULL DEFAULT '[]',
+    closed_at INTEGER, closed_by TEXT, note TEXT, updated_at INTEGER);
+  CREATE TABLE IF NOT EXISTS checks (
+    date TEXT, item_id TEXT, at INTEGER, by TEXT, PRIMARY KEY (date, item_id));
+  CREATE TABLE IF NOT EXISTS photos (
+    id TEXT PRIMARY KEY, date TEXT, item_id TEXT, at INTEGER, by TEXT,
+    file TEXT, uploaded_at INTEGER, deleted_at INTEGER, deleted_by TEXT);
+  CREATE INDEX IF NOT EXISTS photos_date ON photos(date);
+`);
+
+const q = {
+  kvGet: db.prepare('SELECT value FROM kv WHERE key = ?'),
+  kvSet: db.prepare('INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'),
+  sessGet: db.prepare('SELECT * FROM sessions WHERE token = ?'),
+  sessAdd: db.prepare('INSERT INTO sessions (token, pin_tag, name, created_at, last_seen) VALUES (?, ?, ?, ?, ?)'),
+  sessSeen: db.prepare('UPDATE sessions SET last_seen = ? WHERE token = ?'),
+  sessDel: db.prepare('DELETE FROM sessions WHERE token = ?'),
+  sessPurge: db.prepare('DELETE FROM sessions WHERE last_seen < ? OR pin_tag != ?'),
+  dayGet: db.prepare('SELECT * FROM days WHERE date = ?'),
+  dayUpsert: db.prepare(`INSERT INTO days (date, items, updated_at) VALUES (?, ?, ?)
+    ON CONFLICT(date) DO UPDATE SET items = excluded.items, updated_at = excluded.updated_at`),
+  dayClose: db.prepare('UPDATE days SET closed_at = ?, closed_by = ?, note = ?, items = ?, updated_at = ? WHERE date = ?'),
+  dayReopen: db.prepare('UPDATE days SET closed_at = NULL, updated_at = ? WHERE date = ?'),
+  daysOpen: db.prepare('SELECT date FROM days WHERE closed_at IS NULL'),
+  daysAll: db.prepare('SELECT * FROM days ORDER BY date DESC LIMIT ?'),
+  checksOf: db.prepare('SELECT item_id, at, by FROM checks WHERE date = ?'),
+  checkSet: db.prepare(`INSERT INTO checks (date, item_id, at, by) VALUES (?, ?, ?, ?)
+    ON CONFLICT(date, item_id) DO NOTHING`),
+  checkDel: db.prepare('DELETE FROM checks WHERE date = ? AND item_id = ?'),
+  photosOf: db.prepare('SELECT id, item_id FROM photos WHERE date = ? AND deleted_at IS NULL ORDER BY at'),
+  photoGet: db.prepare('SELECT * FROM photos WHERE id = ?'),
+  photoAdd: db.prepare(`INSERT OR IGNORE INTO photos (id, date, item_id, at, by, file, uploaded_at) VALUES (?, ?, ?, ?, ?, ?, ?)`),
+  photoDel: db.prepare('UPDATE photos SET deleted_at = ?, deleted_by = ? WHERE id = ? AND deleted_at IS NULL'),
+};
+
+function getItems() {
+  const row = q.kvGet.get('items');
+  if (row) return JSON.parse(row.value);
+  const items = DEFAULT_ITEMS.map(([text, needsPhoto]) => ({ id: newId(), text, needsPhoto }));
+  q.kvSet.run('items', JSON.stringify(items));
+  return items;
+}
+
+function newId() { return Date.now().toString(36) + crypto.randomBytes(4).toString('hex'); }
+
+// Lista de tareas de un día abierto: la plantilla actual + las tareas ya
+// borradas de la plantilla que ese día tenían marca o fotos.
+function mergedItems(date, stored) {
+  const tpl = getItems().map(i => ({ id: i.id, text: i.text, needsPhoto: !!i.needsPhoto }));
+  const used = new Set([
+    ...q.checksOf.all(date).map(c => c.item_id),
+    ...q.photosOf.all(date).map(p => p.item_id),
+  ]);
+  const orphans = stored.filter(i => !tpl.some(t => t.id === i.id) && used.has(i.id));
+  return [...tpl, ...orphans];
+}
+
+// Crea el día si no existe y refresca su lista de tareas mientras esté abierto.
+function touchDay(date) {
+  const row = q.dayGet.get(date);
+  if (row && row.closed_at) return;
+  const stored = row ? JSON.parse(row.items) : [];
+  q.dayUpsert.run(date, JSON.stringify(mergedItems(date, stored)), Date.now());
+}
+
+function dayState(date) {
+  const row = q.dayGet.get(date);
+  const stored = row ? JSON.parse(row.items) : [];
+  const items = row && row.closed_at ? stored : mergedItems(date, stored);
+  const done = {};
+  for (const c of q.checksOf.all(date)) done[c.item_id] = { at: c.at, by: c.by || '' };
+  const photos = {};
+  for (const p of q.photosOf.all(date)) (photos[p.item_id] = photos[p.item_id] || []).push(p.id);
+  return {
+    date, items, done, photos,
+    closedAt: row ? row.closed_at : null,
+    closedBy: row ? row.closed_by || '' : '',
+    note: row ? row.note || '' : '',
+    exists: !!row,
+  };
+}
+
+/* --------------------------------- validación --------------------------------- */
+
+const RE_DATE = /^\d{4}-\d{2}-\d{2}$/;
+const RE_ID = /^[a-z0-9]{6,40}$/;
+const str = (v, max = 200) => String(v ?? '').trim().slice(0, max);
+const num = v => (Number.isFinite(Number(v)) ? Math.round(Number(v)) : Date.now());
+
+function cleanItems(list) {
+  if (!Array.isArray(list)) throw httpError(400, 'items');
+  return list.slice(0, 200).map(i => {
+    if (!RE_ID.test(String(i.id))) throw httpError(400, 'item id');
+    const text = str(i.text, 120);
+    if (!text) throw httpError(400, 'item text');
+    return { id: i.id, text, needsPhoto: !!i.needsPhoto };
+  });
+}
+
+/* ---------------------------------- operaciones ---------------------------------- */
+
+function applyOp(op, sess) {
+  const by = str(op.by || sess.name, 60);
+  const date = op.date;
+  if (['check', 'uncheck', 'close', 'reopen'].includes(op.type) && !RE_DATE.test(String(date))) throw httpError(400, 'date');
+
+  switch (op.type) {
+    case 'check':
+      if (!RE_ID.test(String(op.itemId))) throw httpError(400, 'itemId');
+      q.checkSet.run(date, op.itemId, num(op.at), by);
+      touchDay(date);
+      break;
+    case 'uncheck':
+      if (!RE_ID.test(String(op.itemId))) throw httpError(400, 'itemId');
+      q.checkDel.run(date, op.itemId);
+      touchDay(date);
+      break;
+    case 'close': {
+      touchDay(date);
+      const items = op.items ? cleanItems(op.items) : dayState(date).items;
+      q.dayClose.run(num(op.at), by, str(op.note, 1000), JSON.stringify(items), Date.now(), date);
+      break;
+    }
+    case 'reopen':
+      q.dayReopen.run(Date.now(), date);
+      touchDay(date);
+      break;
+    case 'deletePhoto': {
+      // Borrado lógico: la foto deja de verse pero el archivo se conserva como evidencia.
+      if (!RE_ID.test(String(op.id))) throw httpError(400, 'id');
+      const p = q.photoGet.get(op.id);
+      q.photoDel.run(Date.now(), by, op.id);
+      if (p) touchDay(p.date);
+      break;
+    }
+    case 'items': {
+      q.kvSet.run('items', JSON.stringify(cleanItems(op.items)));
+      for (const d of q.daysOpen.all()) touchDay(d.date);
+      break;
+    }
+    default:
+      throw httpError(400, 'op desconocida');
+  }
+}
+
+/* ----------------------------------- sesiones ----------------------------------- */
+
+function parseCookies(req) {
+  const out = {};
+  for (const part of (req.headers.cookie || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return out;
+}
+
+function getSession(req) {
+  const token = parseCookies(req).sid;
+  if (!token) return null;
+  const s = q.sessGet.get(token);
+  if (!s || s.pin_tag !== PIN_TAG) return null;
+  if (Date.now() - s.last_seen > 3600e3) q.sessSeen.run(Date.now(), token);
+  return s;
+}
+
+function sessionCookie(token, maxAge) {
+  return `sid=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${COOKIE_SECURE ? '; Secure' : ''}`;
+}
+
+const attempts = new Map(); // ip -> {n, until}
+function clientIp(req) {
+  if (TRUST_PROXY && req.headers['x-forwarded-for']) return req.headers['x-forwarded-for'].split(',')[0].trim();
+  return req.socket.remoteAddress;
+}
+
+function pinMatches(pin) {
+  const a = crypto.createHash('sha256').update(String(pin)).digest();
+  const b = crypto.createHash('sha256').update(PIN).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+/* ------------------------------------- http ------------------------------------- */
+
+function httpError(status, msg) { const e = new Error(msg); e.status = status; return e; }
+
+function send(res, status, body, headers = {}) {
+  const isJson = typeof body !== 'string' && !Buffer.isBuffer(body);
+  res.writeHead(status, {
+    'Content-Type': isJson ? 'application/json; charset=utf-8' : 'text/plain; charset=utf-8',
+    'Cache-Control': 'no-store',
+    ...headers,
+  });
+  res.end(isJson ? JSON.stringify(body) : body);
+}
+
+function readBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', c => {
+      size += c.length;
+      if (size > limit) { reject(httpError(413, 'Demasiado grande')); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+async function readJson(req) {
+  if (!String(req.headers['content-type'] || '').startsWith('application/json')) throw httpError(415, 'JSON');
+  try { return JSON.parse((await readBody(req, MAX_JSON_BYTES)).toString('utf8') || '{}'); }
+  catch (e) { throw e.status ? e : httpError(400, 'JSON no válido'); }
+}
+
+const TYPES = {
+  '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8', '.webmanifest': 'application/manifest+json',
+  '.png': 'image/png', '.svg': 'image/svg+xml', '.json': 'application/json',
+};
+
+function serveStatic(req, res, pathname) {
+  let rel = decodeURIComponent(pathname);
+  if (rel.endsWith('/')) rel += 'index.html';
+  const file = path.normalize(path.join(PUBLIC_DIR, rel));
+  if (!file.startsWith(PUBLIC_DIR + path.sep)) return send(res, 403, 'Prohibido');
+  fs.stat(file, (err, st) => {
+    if (err || !st.isFile()) return send(res, 404, 'No encontrado');
+    const ext = path.extname(file);
+    res.writeHead(200, {
+      'Content-Type': TYPES[ext] || 'application/octet-stream',
+      'Content-Length': st.size,
+      // La app se actualiza siempre (el service worker ya da modo sin conexión).
+      'Cache-Control': ext === '.png' ? 'public, max-age=604800' : 'no-cache',
+    });
+    if (req.method === 'HEAD') return res.end();
+    fs.createReadStream(file).pipe(res);
+  });
+}
+
+async function handleApi(req, res, url) {
+  const p = url.pathname;
+
+  if (p === '/api/login' && req.method === 'POST') {
+    const ip = clientIp(req);
+    const a = attempts.get(ip) || { n: 0, until: 0 };
+    if (a.until > Date.now()) return send(res, 429, { error: 'Demasiados intentos. Espera unos minutos.' });
+    const body = await readJson(req);
+    if (!pinMatches(body.pin || '')) {
+      a.n += 1;
+      if (a.n >= 8) { a.until = Date.now() + 15 * 60e3; a.n = 0; }
+      attempts.set(ip, a);
+      return send(res, 401, { error: 'PIN incorrecto' });
+    }
+    attempts.delete(ip);
+    const token = crypto.randomBytes(32).toString('hex');
+    q.sessAdd.run(token, PIN_TAG, str(body.name, 60), Date.now(), Date.now());
+    return send(res, 200, { ok: true }, { 'Set-Cookie': sessionCookie(token, SESSION_DAYS * 86400) });
+  }
+
+  const sess = getSession(req);
+  if (!sess) return send(res, 401, { error: 'Sin sesión' });
+
+  if (p === '/api/logout' && req.method === 'POST') {
+    q.sessDel.run(parseCookies(req).sid);
+    return send(res, 200, { ok: true }, { 'Set-Cookie': sessionCookie('', 0) });
+  }
+
+  if (p === '/api/state' && req.method === 'GET') {
+    const date = url.searchParams.get('date');
+    if (!RE_DATE.test(String(date))) throw httpError(400, 'date');
+    return send(res, 200, { items: getItems(), day: dayState(date) });
+  }
+
+  if (p === '/api/ops' && req.method === 'POST') {
+    const body = await readJson(req);
+    const ops = Array.isArray(body.ops) ? body.ops.slice(0, 500) : [];
+    db.exec('BEGIN');
+    try { for (const op of ops) applyOp(op, sess); db.exec('COMMIT'); }
+    catch (e) { db.exec('ROLLBACK'); throw e; }
+    return send(res, 200, { ok: true, applied: ops.length });
+  }
+
+  if (p === '/api/days' && req.method === 'GET') {
+    const list = q.daysAll.all(400).map(row => {
+      const s = dayState(row.date);
+      const ids = new Set(s.items.map(i => i.id));
+      return {
+        date: row.date,
+        total: s.items.length,
+        done: Object.keys(s.done).filter(id => ids.has(id)).length,
+        photos: Object.values(s.photos).reduce((n, a) => n + a.length, 0),
+        closedAt: s.closedAt, closedBy: s.closedBy,
+      };
+    });
+    return send(res, 200, { days: list });
+  }
+
+  let m = p.match(/^\/api\/days\/(\d{4}-\d{2}-\d{2})$/);
+  if (m && req.method === 'GET') return send(res, 200, { day: dayState(m[1]) });
+
+  m = p.match(/^\/api\/photos\/([a-z0-9]{6,40})$/);
+  if (m && req.method === 'PUT') {
+    const id = m[1];
+    const date = url.searchParams.get('date');
+    const itemId = url.searchParams.get('item');
+    if (!RE_DATE.test(String(date)) || !RE_ID.test(String(itemId))) throw httpError(400, 'parámetros');
+    if (req.headers['content-type'] !== 'image/jpeg') throw httpError(415, 'Solo JPEG');
+    if (q.photoGet.get(id)) { req.resume(); return send(res, 200, { ok: true, dup: true }); }
+    const buf = await readBody(req, MAX_PHOTO_BYTES);
+    if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) throw httpError(400, 'No es un JPEG');
+    const rel = path.join(date.slice(0, 7), `${date}_${id}.jpg`);
+    fs.mkdirSync(path.join(PHOTO_DIR, date.slice(0, 7)), { recursive: true });
+    const tmp = path.join(PHOTO_DIR, rel + '.tmp');
+    fs.writeFileSync(tmp, buf);
+    fs.renameSync(tmp, path.join(PHOTO_DIR, rel));
+    const at = num(url.searchParams.get('at'));
+    const by = str(url.searchParams.get('by') || sess.name, 60);
+    db.exec('BEGIN');
+    try {
+      q.photoAdd.run(id, date, itemId, at, by, rel, Date.now());
+      q.checkSet.run(date, itemId, at, by);
+      touchDay(date);
+      db.exec('COMMIT');
+    } catch (e) { db.exec('ROLLBACK'); throw e; }
+    return send(res, 201, { ok: true });
+  }
+
+  if (m && (req.method === 'GET' || req.method === 'HEAD')) {
+    const photo = q.photoGet.get(m[1]);
+    if (!photo) return send(res, 404, 'No encontrada');
+    const file = path.join(PHOTO_DIR, photo.file);
+    return fs.stat(file, (err, st) => {
+      if (err) return send(res, 404, 'No encontrada');
+      res.writeHead(200, {
+        'Content-Type': 'image/jpeg', 'Content-Length': st.size,
+        'Cache-Control': 'private, max-age=31536000, immutable',
+      });
+      if (req.method === 'HEAD') return res.end();
+      fs.createReadStream(file).pipe(res);
+    });
+  }
+
+  return send(res, 404, { error: 'No existe' });
+}
+
+const server = http.createServer(async (req, res) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'same-origin');
+  try {
+    const url = new URL(req.url, 'http://localhost');
+    if (url.pathname.startsWith('/api/')) return await handleApi(req, res, url);
+    if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, 'Método no permitido');
+    return serveStatic(req, res, url.pathname);
+  } catch (e) {
+    const status = e.status || 500;
+    if (status === 500) console.error(e);
+    if (!res.headersSent) send(res, status, { error: status === 500 ? 'Error del servidor' : e.message });
+    else res.destroy();
+  }
+});
+
+q.sessPurge.run(Date.now() - SESSION_DAYS * 86400e3, PIN_TAG);
+getItems();
+server.listen(PORT, HOST, () => console.log(`Cierre escuchando en http://${HOST}:${PORT} · datos en ${DATA_DIR}`));

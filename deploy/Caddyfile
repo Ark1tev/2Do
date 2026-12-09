@@ -1,0 +1,10 @@
+# /etc/caddy/Caddyfile
+# Cambia el dominio por el tuyo (con un registro DNS tipo A apuntando a la IP del servidor).
+# Caddy saca y renueva el certificado HTTPS solo.
+cierre.example.com {
+	encode gzip
+	request_body {
+		max_size 10MB
+	}
+	reverse_proxy 127.0.0.1:8080
+}

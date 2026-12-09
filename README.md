@@ -1,0 +1,87 @@
+# Cierre — checklist de cierre del local
+
+Web app para el cierre diario. Incluye la lista de comprobaciones, fotos de evidencia con fecha, hora, tarea y persona estampadas, y el historial de cierres. Se instala en el iPhone desde Safari (*Compartir → Añadir a pantalla de inicio*).
+
+- **Servidor** (`server/`): Node 24 sin dependencias. Los datos van en SQLite y las fotos como `.jpg` en disco.
+- **App** (`public/`): guarda una copia en el móvil y una cola de cambios. Sin cobertura se sigue marcando y haciendo fotos, y todo se sube al volver la conexión.
+- **Acceso**: con el PIN del local. Cada móvil lo pide una vez.
+- **Varios móviles**: comparten el mismo cierre. Se actualiza cada 20 s y al volver a la app.
+- **Fotos borradas**: desaparecen de la app, pero el archivo se queda en el servidor como evidencia.
+- **Hora de corte**: un cierre hecho antes de las 6:00 cuenta como del día anterior (`CUTOFF_HOUR` en `public/app.js`).
+
+## Probar en local
+
+```
+node tools/dev.js
+```
+
+Abre http://localhost:5173. El PIN es `1234` y los datos se guardan en `data-dev/`.
+
+## Instalar en Hetzner (Ubuntu 24.04)
+
+Necesitas un dominio o subdominio con un registro DNS **A** que apunte a la IP del servidor (p. ej. `cierre.tudominio.com`).
+
+Como root en el servidor:
+
+```sh
+# 1. Programas
+curl -fsSL https://deb.nodesource.com/setup_24.x | bash -
+apt install -y nodejs caddy sqlite3 git
+ufw allow OpenSSH && ufw allow 80 && ufw allow 443 && ufw --force enable
+
+# 2. Usuario y carpeta de datos
+useradd --system --home /var/lib/cierre --shell /usr/sbin/nologin cierre
+mkdir -p /var/lib/cierre && chown cierre:cierre /var/lib/cierre
+
+# 3. Código
+git clone https://github.com/Ark1tev/2Do.git /opt/cierre
+
+# 4. Configuración: pon aquí el PIN del local
+cp /opt/cierre/deploy/cierre.env.example /etc/cierre.env
+chmod 600 /etc/cierre.env
+nano /etc/cierre.env
+
+# 5. Servicio
+cp /opt/cierre/deploy/cierre.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now cierre
+systemctl status cierre
+
+# 6. HTTPS: cambia cierre.example.com por tu dominio
+cp /opt/cierre/deploy/Caddyfile /etc/caddy/Caddyfile
+nano /etc/caddy/Caddyfile
+systemctl reload caddy
+```
+
+Después abre `https://tu-dominio` en el iPhone con Safari, mete el PIN y añádela a la pantalla de inicio.
+
+## Copias de seguridad
+
+Sin copias, si el servidor falla se pierden todas las evidencias. Haz las dos cosas:
+
+1. **Backups de Hetzner**: actívalos en la consola de Hetzner, en *Server → Backups*. Hacen una copia diaria de todo el servidor y guardan 7.
+2. **Copia diaria propia**: guarda 30 días de la base de datos y, opcionalmente, lo sube todo a un Storage Box.
+
+   ```sh
+   echo '30 7 * * * root sh /opt/cierre/deploy/backup.sh' > /etc/cron.d/cierre-backup
+   ```
+
+   Para subirlo a un Storage Box, añade `STORAGEBOX=uXXXXX@uXXXXX.your-storagebox.de` al principio de esa línea de cron. Antes tienes que configurar una clave SSH del servidor en el Storage Box.
+
+## Actualizar
+
+```sh
+cd /opt/cierre && git pull && systemctl restart cierre
+```
+
+Si cambias archivos de `public/`, sube `VERSION` en `public/sw.js` para que los móviles cojan la versión nueva.
+
+## Dónde están los datos
+
+| Qué | Dónde |
+| --- | --- |
+| Base de datos (tareas, marcas, cierres) | `/var/lib/cierre/cierre.db` |
+| Fotos | `/var/lib/cierre/fotos/AAAA-MM/AAAA-MM-DD_<id>.jpg` |
+| Copias diarias de la base de datos | `/var/backups/cierre/` |
+
+Los iconos se regeneran con `node tools/make-icons.js`.

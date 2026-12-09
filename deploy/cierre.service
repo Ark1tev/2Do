@@ -1,0 +1,23 @@
+# /etc/systemd/system/cierre.service
+[Unit]
+Description=Cierre - checklist de cierre del local
+After=network.target
+
+[Service]
+User=cierre
+Group=cierre
+WorkingDirectory=/opt/cierre
+EnvironmentFile=/etc/cierre.env
+ExecStart=/usr/bin/node --disable-warning=ExperimentalWarning server/server.js
+Restart=always
+RestartSec=3
+
+# Endurecimiento: solo puede escribir en su carpeta de datos.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/cierre
+
+[Install]
+WantedBy=multi-user.target
