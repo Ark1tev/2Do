@@ -89,6 +89,11 @@ const ICON = {
   down: '<svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>',
   trash: '<svg viewBox="0 0 24 24"><path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12"/></svg>',
   chev: '<svg viewBox="0 0 24 24" width="18" height="18"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>',
+  x: '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>',
+  // Iconos tal como se ven en iOS, para que la guía de instalación se entienda.
+  share: '<svg viewBox="0 0 24 24"><path d="M12 3v12M8 7l4-4 4 4"/><path d="M8.5 10H6.5A1.5 1.5 0 0 0 5 11.5v8A1.5 1.5 0 0 0 6.5 21h11a1.5 1.5 0 0 0 1.5-1.5v-8a1.5 1.5 0 0 0-1.5-1.5h-2"/></svg>',
+  addSquare: '<svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3.5"/><path d="M12 8.5v7M8.5 12h7"/></svg>',
+  install: '<svg viewBox="0 0 24 24"><path d="M12 4v11M7.5 10.5L12 15l4.5-4.5M5 19h14"/></svg>',
 };
 
 /* ------------------------------ estado ------------------------------ */
@@ -289,6 +294,97 @@ async function photoBlob(id) {
   try { return await (await api(`/api/photos/${id}`)).blob(); } catch { return null; }
 }
 
+/* ------------------------------ instalar ------------------------------ */
+// Android (Chrome, Edge, Samsung Internet): el navegador avisa con
+// beforeinstallprompt y el botón abre su ventana de instalación.
+// iPhone/iPad: Apple no deja instalar desde la página, así que el botón
+// abre una guía con los pasos.
+
+let installPrompt = null;    // evento guardado para lanzar la instalación en Android
+const INSTALL_LATER_KEY = 'cierre-install-later';
+const INSTALL_LATER_DAYS = 7;
+
+const ua = navigator.userAgent;
+const isIos = /iPhone|iPad|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const isAndroid = /Android/i.test(ua);
+const isStandalone = () => window.navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+const canInstall = () => !isStandalone() && (isIos || isAndroid || !!installPrompt);
+
+function installLater() {
+  const t = Number(localStorage.getItem(INSTALL_LATER_KEY)) || 0;
+  return Date.now() - t < INSTALL_LATER_DAYS * 864e5;
+}
+
+// Aviso de la pantalla de inicio (y de la de entrada). "Ahora no" lo esconde unos días.
+function installCard() {
+  if (!canInstall() || installLater()) return '';
+  return `
+    <div class="install-card">
+      <img src="icons/icon-192.png" alt="" width="44" height="44">
+      <div class="txt"><b>Instala Cierre</b><span>Tenla en la pantalla de inicio, como una app.</span></div>
+      <button class="btn primary small" data-act="install">Instalar</button>
+      <button class="icon-btn close" data-act="install-later" aria-label="Ahora no">${ICON.x}</button>
+    </div>`;
+}
+
+async function install() {
+  if (installPrompt) {
+    const p = installPrompt;
+    installPrompt = null;   // cada aviso solo se puede usar una vez
+    p.prompt();
+    const { outcome } = await p.userChoice;
+    if (outcome !== 'accepted') render();
+    return;
+  }
+  openInstallGuide();
+}
+
+function openInstallGuide() {
+  const step = (n, html) => `<li><span class="n">${n}</span><span>${html}</span></li>`;
+  let steps;
+  if (isIos) {
+    const chrome = /CriOS/.test(ua);
+    steps = [
+      chrome
+        ? `Toca <b>Compartir</b> <span class="ico">${ICON.share}</span> arriba a la derecha, en la barra de direcciones.`
+        : `Toca <b>Compartir</b> <span class="ico">${ICON.share}</span> en la barra de Safari. Si no lo ves, toca antes <b>···</b>.`,
+      `Baja un poco y toca <b>Añadir a pantalla de inicio</b> <span class="ico">${ICON.addSquare}</span>. Si no está, toca <b>Ver más</b>.`,
+      'Deja activado <b>Abrir como app web</b> si aparece, y toca <b>Añadir</b>.',
+    ];
+  } else {
+    steps = [
+      'Abre el menú del navegador <b>⋮</b> (arriba a la derecha).',
+      'Toca <b>Instalar aplicación</b> o <b>Añadir a pantalla de inicio</b>.',
+      'Confirma con <b>Instalar</b>.',
+    ];
+  }
+  openSheet(`
+    <div class="stack install-guide">
+      <div>
+        <h2>Instalar Cierre</h2>
+        <p>Así tendrás el icono en la pantalla de inicio y se abrirá a pantalla completa, como una app.</p>
+      </div>
+      <ol>${steps.map((s, i) => step(i + 1, s)).join('')}</ol>
+      <p class="small-text">${isIos
+        ? '¿No sale la opción? Abre esta página en <b>Safari</b> (desde WhatsApp o Instagram no se puede).'
+        : '¿No sale la opción? Abre esta página en <b>Chrome</b>.'}</p>
+      <button type="button" class="btn primary block" data-act="close-sheet">Entendido</button>
+    </div>`);
+}
+
+window.addEventListener('beforeinstallprompt', e => {
+  e.preventDefault();       // en vez de la barra del navegador, usamos nuestro botón
+  installPrompt = e;
+  if (state.today) softRender(); // puede llegar antes de que la app haya arrancado
+});
+
+window.addEventListener('appinstalled', () => {
+  installPrompt = null;
+  closeSheet();
+  toast('Cierre instalada ✓ Ábrela desde la pantalla de inicio');
+  render();
+});
+
 /* ------------------------------ render ------------------------------ */
 
 function setHeader(title, subtitle, back = false) {
@@ -302,8 +398,8 @@ async function render() {
   const main = $('#main');
   document.querySelectorAll('.tabbar button').forEach(b =>
     b.classList.toggle('active', b.dataset.tab === state.tab));
-  if (state.auth === false) main.innerHTML = renderLogin();
-  else if (state.tab === 'hoy') main.innerHTML = await renderToday();
+  if (state.auth === false) main.innerHTML = installCard() + renderLogin();
+  else if (state.tab === 'hoy') main.innerHTML = installCard() + await renderToday();
   else if (state.tab === 'historial' && state.detail) main.innerHTML = await renderDetail(state.detail);
   else if (state.tab === 'historial') main.innerHTML = await renderHistory();
   else main.innerHTML = await renderSettings();
@@ -472,7 +568,6 @@ async function renderSettings() {
       <button class="icon-btn del" data-act="remove" data-id="${it.id}" aria-label="Borrar">${ICON.trash}</button>
     </div>`).join('');
 
-  const standalone = window.navigator.standalone || matchMedia('(display-mode: standalone)').matches;
   const status = !state.online
     ? `Sin conexión. ${state.pending ? `${state.pending} cambio${state.pending > 1 ? 's' : ''} se subirán al volver la conexión.` : ''}`
     : state.pending ? `Subiendo ${state.pending} cambio${state.pending > 1 ? 's' : ''}…` : 'Todo sincronizado con el servidor ✓';
@@ -494,16 +589,12 @@ async function renderSettings() {
     </div>
     <p class="legend">${ICON.cam} activado = foto obligatoria para marcarla</p>
 
-    ${standalone ? '' : `
-    <div class="section-title">Instalar en el iPhone</div>
-    <div class="card pad install small-text">
-      Para usarla como una app:
-      <ol>
-        <li>Abre esta página en <b>Safari</b>.</li>
-        <li>Pulsa el botón <b>Compartir</b> (cuadrado con flecha).</li>
-        <li>Elige <b>Añadir a pantalla de inicio</b>.</li>
-      </ol>
-    </div>`}
+    ${canInstall() ? `
+    <div class="section-title">Instalar en el móvil</div>
+    <div class="card pad">
+      <p class="muted small-text" style="margin:0 0 12px">Pon el icono de Cierre en la pantalla de inicio para abrirla como una app.</p>
+      <button class="btn primary block" data-act="install">${ICON.install} Instalar Cierre</button>
+    </div>` : ''}
 
     <div class="section-title">Datos</div>
     <div class="card pad">
@@ -777,6 +868,13 @@ async function onClick(e) {
 
     case 'close-sheet':
       return closeSheet();
+
+    case 'install':
+      return install();
+
+    case 'install-later':
+      localStorage.setItem(INSTALL_LATER_KEY, String(Date.now()));
+      return render();
 
     case 'reopen':
       if (!confirm('¿Reabrir el cierre de hoy para seguir marcando?')) return;

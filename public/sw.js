@@ -1,6 +1,6 @@
 // Service worker: guarda la app para que abra sin conexión.
 // Sube VERSION cada vez que cambies algún archivo para que los móviles se actualicen.
-const VERSION = 'cierre-v3';
+const VERSION = 'cierre-v4';
 const FILES = [
   './',
   'index.html',

@@ -221,8 +221,33 @@ textarea.input { min-height: 90px; resize: vertical; }
 .add-row .input { flex: 1; }
 .legend { font-size: 13px; color: var(--muted); margin: 8px 4px 0; display: flex; align-items: center; gap: 6px; }
 .legend svg { width: 18px; height: 18px; fill: none; stroke: var(--warn); stroke-width: 2; }
-.install ol { margin: 8px 0 0; padding-left: 20px; }
-.install li { margin: 4px 0; }
+/* ---------- instalar ---------- */
+.install-card {
+  display: flex; align-items: center; gap: 12px;
+  background: var(--card); border-radius: var(--radius); box-shadow: var(--shadow);
+  padding: 12px 6px 12px 12px; margin-bottom: 12px;
+  border: 1.5px solid color-mix(in srgb, var(--brand) 35%, transparent);
+}
+.install-card img { flex: none; border-radius: 10px; }
+.install-card .txt { flex: 1; min-width: 0; line-height: 1.25; }
+.install-card .txt b { display: block; font-size: 15px; }
+.install-card .txt span { font-size: 13px; color: var(--muted); }
+.install-card .close { width: 32px; height: 32px; }
+.install-card .close svg { width: 18px; height: 18px; }
+.btn svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+.install-guide ol { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 14px; }
+.install-guide li { display: flex; gap: 12px; align-items: flex-start; line-height: 1.4; }
+.install-guide .n {
+  flex: none; width: 28px; height: 28px; border-radius: 50%;
+  background: var(--brand); color: #fff; font-weight: 700; font-size: 15px;
+  display: grid; place-items: center;
+}
+.install-guide .ico {
+  display: inline-grid; place-items: center; vertical-align: -6px;
+  width: 26px; height: 26px; border-radius: 7px; background: var(--line); color: #2f7cf6;
+}
+.install-guide .ico svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.install-guide > p { margin: 0; }
 
 /* ---------- tab bar ---------- */
 .tabbar {
