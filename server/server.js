@@ -76,6 +76,9 @@ db.exec(`
     id TEXT PRIMARY KEY, date TEXT, item_id TEXT, at INTEGER, by TEXT,
     file TEXT, uploaded_at INTEGER, deleted_at INTEGER, deleted_by TEXT);
   CREATE INDEX IF NOT EXISTS photos_date ON photos(date);
+  -- Cierres eliminados del historial: se guarda una copia por si hace falta recuperarlos.
+  CREATE TABLE IF NOT EXISTS deleted_days (
+    id INTEGER PRIMARY KEY, date TEXT, data TEXT, deleted_at INTEGER, deleted_by TEXT);
 `);
 
 const q = {
@@ -101,6 +104,10 @@ const q = {
   photoGet: db.prepare('SELECT * FROM photos WHERE id = ?'),
   photoAdd: db.prepare(`INSERT OR IGNORE INTO photos (id, date, item_id, at, by, file, uploaded_at) VALUES (?, ?, ?, ?, ?, ?, ?)`),
   photoDel: db.prepare('UPDATE photos SET deleted_at = ?, deleted_by = ? WHERE id = ? AND deleted_at IS NULL'),
+  photosDelDay: db.prepare('UPDATE photos SET deleted_at = ?, deleted_by = ? WHERE date = ? AND deleted_at IS NULL'),
+  checksDelDay: db.prepare('DELETE FROM checks WHERE date = ?'),
+  dayDel: db.prepare('DELETE FROM days WHERE date = ?'),
+  trashAdd: db.prepare('INSERT INTO deleted_days (date, data, deleted_at, deleted_by) VALUES (?, ?, ?, ?)'),
 };
 
 function getItems() {
@@ -221,7 +228,7 @@ function applyOp(op, sess) {
   if (!op || typeof op !== 'object') throw httpError(400, 'op');
   const by = str(op.by || sess.name, 60);
   const date = op.date;
-  if (['check', 'uncheck', 'close', 'reopen'].includes(op.type) && !RE_DATE.test(String(date))) throw httpError(400, 'date');
+  if (['check', 'uncheck', 'close', 'reopen', 'deleteDay'].includes(op.type) && !RE_DATE.test(String(date))) throw httpError(400, 'date');
 
   switch (op.type) {
     // En un día ya cerrado no se cambia lo marcado: hay que reabrirlo antes.
@@ -255,6 +262,18 @@ function applyOp(op, sess) {
       if (p && isClosed(p.date)) break;
       q.photoDel.run(Date.now(), by, op.id);
       if (p) touchDay(p.date);
+      break;
+    }
+    case 'deleteDay': {
+      // Quita el cierre del historial (esté abierto o cerrado). Se guarda una
+      // copia en deleted_days y las fotos se quedan en disco, como al borrar
+      // una foto suelta. Si luego se marca algo ese día, empieza de cero.
+      const row = q.dayGet.get(date);
+      if (!row) break;
+      q.trashAdd.run(date, JSON.stringify(dayState(date)), Date.now(), by);
+      q.photosDelDay.run(Date.now(), by, date);
+      q.checksDelDay.run(date);
+      q.dayDel.run(date);
       break;
     }
     case 'itemAdd':

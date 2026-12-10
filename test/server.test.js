@@ -208,6 +208,31 @@ describe('servidor', () => {
     assert.ok(day.done[items[3].id]);
   });
 
+  test('eliminar un cierre lo quita del historial y el día empieza de cero', async () => {
+    const before = (await a.req('GET', '/api/days')).data.days;
+    assert.ok(before.some(d => d.date === DATE));
+
+    const r = await b.ops([{ type: 'deleteDay', date: DATE }]);
+    assert.deepEqual(r.data.rejected, []);
+
+    const after = (await a.req('GET', '/api/days')).data.days;
+    assert.ok(!after.some(d => d.date === DATE));
+    let { day } = (await a.state()).data;
+    assert.equal(day.exists, false);
+    assert.deepEqual(day.done, {});
+    assert.deepEqual(day.photos, {});
+
+    // Borrar un día que no existe no da error; una fecha mala sí.
+    const again = await b.ops([{ type: 'deleteDay', date: DATE }, { type: 'deleteDay', date: 'hoy' }]);
+    assert.deepEqual(again.data.rejected.map(x => x.index), [1]);
+
+    // Si se vuelve a marcar algo ese día, sale de nuevo en el historial, limpio.
+    await a.ops([{ type: 'check', date: DATE, itemId: items[0].id, at: 7 }]);
+    ({ day } = (await a.state()).data);
+    assert.deepEqual(Object.keys(day.done), [items[0].id]);
+    assert.equal(day.closedAt, null);
+  });
+
   test('archivos estáticos: ruta mal codificada y salir de public/', async () => {
     assert.equal(await rawGet(srv.port, '/%E0%A4%A'), 400);
     assert.equal(await rawGet(srv.port, '/..%2fserver%2fserver.js'), 403);

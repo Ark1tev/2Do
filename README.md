@@ -8,6 +8,7 @@ Web app para el cierre diario. Incluye la lista de comprobaciones, fotos de evid
 - **Días cerrados**: no cambian hasta que se reabren. Si un móvil sin conexión marca algo después del cierre, se ignora. Sus fotos sí se guardan como evidencia.
 - **Varios móviles**: comparten el mismo cierre. Se actualiza cada 20 s y al volver a la app.
 - **Fotos borradas**: desaparecen de la app, pero el archivo se queda en el servidor como evidencia.
+- **Eliminar un cierre**: desde el historial, abriendo el día. Lo puede hacer cualquiera con sesión y desaparece en todos los móviles. Se guarda una copia en la tabla `deleted_days` y las fotos se quedan en disco.
 - **Hora de corte**: un cierre hecho antes de las 6:00 cuenta como del día anterior (`CUTOFF_HOUR` en `public/app.js`).
 
 ## Probar en local

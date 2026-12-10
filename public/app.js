@@ -520,6 +520,9 @@ async function renderHistory() {
     offline = true;
     days = (await dbAll('days')).map(summarizeLocal).sort((a, b) => b.date.localeCompare(a.date));
   }
+  // Los cierres eliminados en este móvil que aún no han llegado al servidor no se enseñan.
+  const deleting = new Set((await dbAll('outbox')).filter(o => o.type === 'deleteDay').map(o => o.date));
+  days = days.filter(d => !deleting.has(d.date));
   const note = offline ? '<p class="muted small-text" style="margin:0 4px 10px">Sin conexión: solo se ven los cierres guardados en este móvil.</p>' : '';
   if (!days.length) return note + '<div class="empty">Todavía no hay cierres guardados.</div>';
   const rows = days.map(d => {
@@ -553,7 +556,33 @@ async function renderDetail(date) {
     + await renderItems(day, false)
     + `<div class="finish">
         <button class="btn primary block" data-act="share" data-date="${date}">Enviar resumen</button>
+        <button class="btn danger block" data-act="delete-day" data-date="${date}" style="margin-top:10px">${ICON.trash} Eliminar este cierre</button>
       </div>`;
+}
+
+// Quita un cierre del historial, en este móvil y (al sincronizar) en el servidor.
+async function deleteDay(date) {
+  if (!confirm(`¿Eliminar el cierre del ${longDate(date).toLowerCase()}?\n\nDesaparece del historial en todos los móviles.`)) return;
+  await dbDel('days', date);
+  for (const p of await dbAll('photos')) {
+    if (p.date !== date) continue;
+    await dbDel('photos', p.id); // si estaba por subir, ya no se sube
+    const u = photoUrls.get(p.id);
+    if (u && u.startsWith('blob:')) URL.revokeObjectURL(u);
+    photoUrls.delete(p.id);
+  }
+  if (state.today && state.today.date === date) {
+    state.today = newDay(date);
+    syncDayItems(state.today);
+  }
+  shareCache = null;
+  localVersion++;
+  await queue({ type: 'deleteDay', date });
+  state.detail = null;
+  state.detailDay = null;
+  window.scrollTo(0, 0);
+  toast('Cierre eliminado');
+  return render();
 }
 
 async function renderSettings() {
@@ -891,6 +920,9 @@ async function onClick(e) {
       state.detail = el.dataset.date;
       window.scrollTo(0, 0);
       return render();
+
+    case 'delete-day':
+      return deleteDay(el.dataset.date);
 
     case 'need-photo': {
       const it = state.items.find(i => i.id === id);
