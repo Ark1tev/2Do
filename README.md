@@ -4,7 +4,8 @@ Web app para el cierre diario. Incluye la lista de comprobaciones, fotos de evid
 
 - **Servidor** (`server/`): Node 24 sin dependencias. Los datos van en SQLite y las fotos como `.jpg` en disco.
 - **App** (`public/`): guarda una copia en el móvil y una cola de cambios. Sin cobertura se sigue marcando y haciendo fotos, y todo se sube al volver la conexión.
-- **Acceso**: con el PIN del local. Cada móvil lo pide una vez.
+- **Acceso**: con el PIN del local. Cada móvil lo pide una vez. Tras 8 fallos desde una IP, esa IP espera 15 minutos. Tras 50 fallos en 24 h en total, ningún móvil nuevo puede entrar hasta que bajen (los que ya tienen sesión siguen funcionando).
+- **Días cerrados**: no cambian hasta que se reabren. Si un móvil sin conexión marca algo después del cierre, se ignora. Sus fotos sí se guardan como evidencia.
 - **Varios móviles**: comparten el mismo cierre. Se actualiza cada 20 s y al volver a la app.
 - **Fotos borradas**: desaparecen de la app, pero el archivo se queda en el servidor como evidencia.
 - **Hora de corte**: un cierre hecho antes de las 6:00 cuenta como del día anterior (`CUTOFF_HOUR` en `public/app.js`).
@@ -17,11 +18,17 @@ node tools/dev.js
 
 Abre http://localhost:5173. El PIN es `1234` y los datos se guardan en `data-dev/`.
 
+Tests (arrancan el servidor en una carpeta temporal):
+
+```
+npm test
+```
+
 ## Desplegar con Coolify
 
 1. En Coolify, ve a **+ New Resource**, elige este repositorio de GitHub y la rama `main`.
 2. **Build Pack**: `Docker Compose`. El archivo es `/docker-compose.yml`.
-3. En **Environment Variables**, define `CIERRE_PIN` con el PIN del local (mínimo 4 caracteres).
+3. En **Environment Variables**, define `CIERRE_PIN` con el PIN del local. Usa al menos 6 cifras: es la única barrera de acceso (con menos de 4 el servidor no arranca).
 4. En el servicio `cierre`, pon tu dominio en **Domains** (p. ej. `https://cierre.tudominio.com`). El dominio tiene que tener un registro DNS **A** que apunte a la IP del servidor. Coolify pone el HTTPS solo.
 5. Pulsa **Deploy**.
 

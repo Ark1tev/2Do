@@ -13,6 +13,7 @@ const PHOTO_MAX_SIDE = 1280;
 const PHOTO_QUALITY = 0.72;
 const SYNC_EVERY_MS = 20000;
 const KEEP_LOCAL_PHOTOS_DAYS = 3;
+const MAX_BATCH = 100; // cambios por petición al servidor
 
 /* ---------------------------- IndexedDB ---------------------------- */
 
@@ -182,10 +183,17 @@ async function flush() {
       await dbDel('outbox', op.seq);
     } else {
       const batch = [];
-      while (i < ops.length && ops[i].type !== 'photo') batch.push(ops[i++]);
-      try { await postJson('/api/ops', { ops: batch.map(({ seq, ...o }) => o) }); }
-      catch (e) { if (!isRejected(e)) throw e; console.warn('Cambios rechazados', e, batch); }
-      for (const o of batch) await dbDel('outbox', o.seq);
+      while (i < ops.length && ops[i].type !== 'photo' && batch.length < MAX_BATCH) batch.push(ops[i++]);
+      // El servidor descarta por separado los cambios no válidos y dice cuántos
+      // ha procesado: solo esos salen de la cola.
+      let done = batch.length;
+      try {
+        const r = await postJson('/api/ops', { ops: batch.map(({ seq, ...o }) => o) });
+        if (r.rejected && r.rejected.length) console.warn('Cambios rechazados', r.rejected);
+        if (Number.isInteger(r.applied)) done = Math.min(r.applied, batch.length);
+      } catch (e) { if (!isRejected(e)) throw e; console.warn('Lote rechazado', e, batch); }
+      for (const o of batch.slice(0, done)) await dbDel('outbox', o.seq);
+      if (done < batch.length) return; // el resto, en la próxima sincronización
     }
   }
 }
@@ -292,15 +300,15 @@ function setHeader(title, subtitle, back = false) {
 
 async function render() {
   const main = $('#main');
-  const login = state.auth === false;
-  document.querySelector('.tabbar').hidden = login;
   document.querySelectorAll('.tabbar button').forEach(b =>
     b.classList.toggle('active', b.dataset.tab === state.tab));
-  if (login) main.innerHTML = renderLogin();
+  if (state.auth === false) main.innerHTML = renderLogin();
   else if (state.tab === 'hoy') main.innerHTML = await renderToday();
   else if (state.tab === 'historial' && state.detail) main.innerHTML = await renderDetail(state.detail);
   else if (state.tab === 'historial') main.innerHTML = await renderHistory();
   else main.innerHTML = await renderSettings();
+  // Después de pintar: el historial puede descubrir que la sesión ha caducado.
+  document.querySelector('.tabbar').hidden = state.auth === false;
   updateSyncBadge();
 }
 
@@ -703,10 +711,12 @@ function openFinishSheet() {
 
 /* ------------------------------ acciones ------------------------------ */
 
-async function saveItems() {
+// Guarda la plantilla en el móvil y manda solo el cambio hecho (no la lista
+// entera), para no pisar lo que otro móvil haya cambiado mientras tanto.
+async function saveItems(op) {
   localVersion++;
   await dbPut('kv', state.items, 'items');
-  await queue({ type: 'items', items: state.items });
+  await queue(op);
   if (state.today && !state.today.closedAt) {
     syncDayItems(state.today);
     await dbPut('days', state.today);
@@ -736,6 +746,7 @@ async function onClick(e) {
     case 'toggle': {
       if (!day || day.closedAt) return;
       const item = day.items.find(i => i.id === id);
+      if (!item) return render();
       if (day.done[id]) {
         delete day.done[id];
         await saveDay(day);
@@ -785,25 +796,28 @@ async function onClick(e) {
 
     case 'need-photo': {
       const it = state.items.find(i => i.id === id);
+      if (!it) return render();
       it.needsPhoto = !it.needsPhoto;
-      await saveItems();
+      await saveItems({ type: 'itemUpdate', id, needsPhoto: it.needsPhoto });
       return render();
     }
 
     case 'move': {
       const i = state.items.findIndex(x => x.id === id);
-      const j = i + Number(el.dataset.dir);
-      if (j < 0 || j >= state.items.length) return;
+      const dir = Number(el.dataset.dir);
+      const j = i + dir;
+      if (i < 0 || j < 0 || j >= state.items.length) return;
       [state.items[i], state.items[j]] = [state.items[j], state.items[i]];
-      await saveItems();
+      await saveItems({ type: 'itemMove', id, dir });
       return render();
     }
 
     case 'remove': {
       const it = state.items.find(i => i.id === id);
+      if (!it) return render();
       if (!confirm(`¿Quitar "${it.text}" de la lista de cierre?`)) return;
       state.items = state.items.filter(i => i.id !== id);
-      await saveItems();
+      await saveItems({ type: 'itemRemove', id });
       return render();
     }
 
@@ -855,8 +869,9 @@ async function onSubmit(e) {
   if (form.dataset.act === 'add') {
     const text = String(fd.get('text') || '').trim();
     if (!text) return;
-    state.items.push({ id: uid(), text, needsPhoto: false });
-    await saveItems();
+    const item = { id: uid(), text: text.slice(0, 120), needsPhoto: false };
+    state.items.push(item);
+    await saveItems({ type: 'itemAdd', item });
     await render();
     const input = document.querySelector('form[data-act="add"] input');
     if (input) input.focus();
@@ -891,7 +906,7 @@ async function onChange(e) {
     if (!text) { el.value = it.text; return; }
     if (text === it.text) return;
     it.text = text;
-    await saveItems();
+    await saveItems({ type: 'itemUpdate', id: it.id, text });
   } else if (el.dataset.act === 'set-name') {
     state.name = el.value.trim();
     await dbPut('kv', state.name, 'name');

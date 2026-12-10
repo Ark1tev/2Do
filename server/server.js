@@ -23,10 +23,24 @@ const TRUST_PROXY = process.env.TRUST_PROXY !== '0';
 const SESSION_DAYS = 365;
 const MAX_PHOTO_BYTES = 8 * 1024 * 1024;
 const MAX_JSON_BYTES = 256 * 1024;
+const MAX_OPS = 500;          // cambios por petición; el resto se manda en la siguiente
+const MAX_ITEMS = 200;
+
+// Intentos de PIN. Por IP: 8 fallos seguidos bloquean esa IP 15 minutos.
+// En total (todas las IPs): LOGIN_GLOBAL_MAX fallos en 24 h bloquean la entrada
+// de móviles nuevos hasta que pasen. Frena a quien cambie de IP para probar PINs.
+// Los móviles que ya tienen sesión siguen funcionando.
+const LOGIN_IP_MAX = 8;
+const LOGIN_IP_LOCK_MS = 15 * 60e3;
+const LOGIN_GLOBAL_MAX = Number(process.env.LOGIN_GLOBAL_MAX) || 50;
+const LOGIN_GLOBAL_WINDOW_MS = 24 * 3600e3;
 
 if (PIN.length < 4) {
-  console.error('Falta CIERRE_PIN (mínimo 4 caracteres). Ej: CIERRE_PIN=4821 node server/server.js');
+  console.error('Falta CIERRE_PIN (mínimo 4 caracteres). Ej: CIERRE_PIN=482193 node server/server.js');
   process.exit(1);
+}
+if (PIN.length < 6) {
+  console.warn('Aviso: el PIN tiene menos de 6 caracteres. Es la única barrera de acceso: usa uno más largo.');
 }
 // Si cambias el PIN, las sesiones antiguas dejan de valer.
 const PIN_TAG = crypto.createHash('sha256').update('cierre:' + PIN).digest('hex').slice(0, 16);
@@ -143,31 +157,84 @@ const RE_ID = /^[a-z0-9]{6,40}$/;
 const str = (v, max = 200) => String(v ?? '').trim().slice(0, max);
 const num = v => (Number.isFinite(Number(v)) ? Math.round(Number(v)) : Date.now());
 
+function cleanItem(i) {
+  if (!i || typeof i !== 'object') throw httpError(400, 'item');
+  if (!RE_ID.test(String(i.id))) throw httpError(400, 'item id');
+  const text = str(i.text, 120);
+  if (!text) throw httpError(400, 'item text');
+  return { id: i.id, text, needsPhoto: !!i.needsPhoto };
+}
+
 function cleanItems(list) {
   if (!Array.isArray(list)) throw httpError(400, 'items');
-  return list.slice(0, 200).map(i => {
-    if (!RE_ID.test(String(i.id))) throw httpError(400, 'item id');
-    const text = str(i.text, 120);
-    if (!text) throw httpError(400, 'item text');
-    return { id: i.id, text, needsPhoto: !!i.needsPhoto };
-  });
+  return list.slice(0, MAX_ITEMS).map(cleanItem);
 }
+
+const isClosed = date => !!(q.dayGet.get(date) || {}).closed_at;
 
 /* ---------------------------------- operaciones ---------------------------------- */
 
+// Guarda la plantilla y la aplica a los días que siguen abiertos.
+function saveTemplate(items) {
+  q.kvSet.run('items', JSON.stringify(items));
+  for (const d of q.daysOpen.all()) touchDay(d.date);
+}
+
+// Los cambios de la plantilla van tarea a tarea (añadir, editar, mover, quitar)
+// para que los de varios móviles se sumen en vez de pisarse. Si la tarea ya no
+// existe porque otro móvil la quitó, el cambio no hace nada.
+function applyItemOp(op) {
+  const items = getItems();
+  if (op.type === 'itemAdd') {
+    const item = cleanItem(op.item);
+    if (items.some(i => i.id === item.id)) return;
+    if (items.length >= MAX_ITEMS) throw httpError(400, 'Demasiadas tareas');
+    items.push(item);
+    return saveTemplate(items);
+  }
+  if (!RE_ID.test(String(op.id))) throw httpError(400, 'id');
+  const i = items.findIndex(x => x.id === op.id);
+  if (i < 0) return;
+  switch (op.type) {
+    case 'itemUpdate':
+      if (op.text !== undefined) {
+        const text = str(op.text, 120);
+        if (!text) throw httpError(400, 'item text');
+        items[i].text = text;
+      }
+      if (op.needsPhoto !== undefined) items[i].needsPhoto = !!op.needsPhoto;
+      break;
+    case 'itemMove': {
+      const j = i + (Number(op.dir) < 0 ? -1 : 1);
+      if (j < 0 || j >= items.length) return;
+      [items[i], items[j]] = [items[j], items[i]];
+      break;
+    }
+    case 'itemRemove':
+      items.splice(i, 1);
+      break;
+  }
+  saveTemplate(items);
+}
+
 function applyOp(op, sess) {
+  if (!op || typeof op !== 'object') throw httpError(400, 'op');
   const by = str(op.by || sess.name, 60);
   const date = op.date;
   if (['check', 'uncheck', 'close', 'reopen'].includes(op.type) && !RE_DATE.test(String(date))) throw httpError(400, 'date');
 
   switch (op.type) {
+    // En un día ya cerrado no se cambia lo marcado: hay que reabrirlo antes.
+    // Así, un móvil que estaba sin conexión no altera un cierre ya hecho.
     case 'check':
       if (!RE_ID.test(String(op.itemId))) throw httpError(400, 'itemId');
+      if (isClosed(date)) break;
       q.checkSet.run(date, op.itemId, num(op.at), by);
       touchDay(date);
       break;
     case 'uncheck':
       if (!RE_ID.test(String(op.itemId))) throw httpError(400, 'itemId');
+      if (isClosed(date)) break;
       q.checkDel.run(date, op.itemId);
       touchDay(date);
       break;
@@ -185,15 +252,22 @@ function applyOp(op, sess) {
       // Borrado lógico: la foto deja de verse pero el archivo se conserva como evidencia.
       if (!RE_ID.test(String(op.id))) throw httpError(400, 'id');
       const p = q.photoGet.get(op.id);
+      if (p && isClosed(p.date)) break;
       q.photoDel.run(Date.now(), by, op.id);
       if (p) touchDay(p.date);
       break;
     }
-    case 'items': {
-      q.kvSet.run('items', JSON.stringify(cleanItems(op.items)));
-      for (const d of q.daysOpen.all()) touchDay(d.date);
+    case 'itemAdd':
+    case 'itemUpdate':
+    case 'itemMove':
+    case 'itemRemove':
+      applyItemOp(op);
       break;
-    }
+    case 'items':
+      // Lista entera: la mandaban las versiones antiguas de la app. Se sigue
+      // aceptando por si queda alguna en la cola de un móvil sin actualizar.
+      saveTemplate(cleanItems(op.items));
+      break;
     default:
       throw httpError(400, 'op desconocida');
   }
@@ -223,10 +297,35 @@ function sessionCookie(token, maxAge) {
   return `sid=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${COOKIE_SECURE ? '; Secure' : ''}`;
 }
 
-const attempts = new Map(); // ip -> {n, until}
+// El proxy (Caddy, o Traefik en Coolify) añade la IP real al FINAL de
+// X-Forwarded-For. Lo que va delante lo manda el cliente y se puede falsear.
 function clientIp(req) {
-  if (TRUST_PROXY && req.headers['x-forwarded-for']) return req.headers['x-forwarded-for'].split(',')[0].trim();
+  const xff = TRUST_PROXY && req.headers['x-forwarded-for'];
+  if (xff) return xff.split(',').pop().trim();
   return req.socket.remoteAddress;
+}
+
+const attempts = new Map(); // ip -> {n, until}
+const loginFails = [];      // hora de cada fallo de las últimas 24 h, de cualquier IP
+
+function loginBlocked(ip, now) {
+  while (loginFails.length && loginFails[0] < now - LOGIN_GLOBAL_WINDOW_MS) loginFails.shift();
+  if (loginFails.length >= LOGIN_GLOBAL_MAX) return true;
+  const a = attempts.get(ip);
+  return !!a && a.until > now;
+}
+
+function loginFailed(ip, now) {
+  loginFails.push(now);
+  if (loginFails.length === LOGIN_GLOBAL_MAX) {
+    console.warn(`${LOGIN_GLOBAL_MAX} PIN incorrectos en 24 h: la entrada de móviles nuevos queda bloqueada hasta que bajen.`);
+  }
+  const a = attempts.get(ip) || { n: 0, until: 0 };
+  a.n += 1;
+  if (a.n >= LOGIN_IP_MAX) { a.until = now + LOGIN_IP_LOCK_MS; a.n = 0; }
+  attempts.set(ip, a);
+  // Que el mapa no crezca sin fin con IPs que no vuelven.
+  if (attempts.size > 10000) for (const [k, v] of attempts) if (v.until < now) attempts.delete(k);
 }
 
 function pinMatches(pin) {
@@ -276,7 +375,8 @@ const TYPES = {
 };
 
 function serveStatic(req, res, pathname) {
-  let rel = decodeURIComponent(pathname);
+  let rel;
+  try { rel = decodeURIComponent(pathname); } catch { return send(res, 400, 'Ruta no válida'); }
   if (rel.endsWith('/')) rel += 'index.html';
   const file = path.normalize(path.join(PUBLIC_DIR, rel));
   if (!file.startsWith(PUBLIC_DIR + path.sep)) return send(res, 403, 'Prohibido');
@@ -299,13 +399,10 @@ async function handleApi(req, res, url) {
 
   if (p === '/api/login' && req.method === 'POST') {
     const ip = clientIp(req);
-    const a = attempts.get(ip) || { n: 0, until: 0 };
-    if (a.until > Date.now()) return send(res, 429, { error: 'Demasiados intentos. Espera unos minutos.' });
+    if (loginBlocked(ip, Date.now())) return send(res, 429, { error: 'Demasiados intentos. Espera unos minutos.' });
     const body = await readJson(req);
     if (!pinMatches(body.pin || '')) {
-      a.n += 1;
-      if (a.n >= 8) { a.until = Date.now() + 15 * 60e3; a.n = 0; }
-      attempts.set(ip, a);
+      loginFailed(ip, Date.now());
       return send(res, 401, { error: 'PIN incorrecto' });
     }
     attempts.delete(ip);
@@ -330,11 +427,28 @@ async function handleApi(req, res, url) {
 
   if (p === '/api/ops' && req.method === 'POST') {
     const body = await readJson(req);
-    const ops = Array.isArray(body.ops) ? body.ops.slice(0, 500) : [];
+    const ops = Array.isArray(body.ops) ? body.ops.slice(0, MAX_OPS) : [];
+    // Un cambio no válido se descarta solo, sin llevarse al resto del lote.
+    // "applied" dice cuántos se han procesado: el móvil reenvía los que sobren.
+    const rejected = [];
     db.exec('BEGIN');
-    try { for (const op of ops) applyOp(op, sess); db.exec('COMMIT'); }
-    catch (e) { db.exec('ROLLBACK'); throw e; }
-    return send(res, 200, { ok: true, applied: ops.length });
+    try {
+      ops.forEach((op, index) => {
+        db.exec('SAVEPOINT op');
+        try {
+          applyOp(op, sess);
+          db.exec('RELEASE op');
+        } catch (e) {
+          db.exec('ROLLBACK TO op');
+          db.exec('RELEASE op');
+          if (!e.status) throw e; // fallo del servidor, no del cambio
+          rejected.push({ index, error: e.message });
+        }
+      });
+      db.exec('COMMIT');
+    } catch (e) { db.exec('ROLLBACK'); throw e; }
+    if (rejected.length) console.warn('Cambios rechazados', JSON.stringify(rejected));
+    return send(res, 200, { ok: true, applied: ops.length, rejected });
   }
 
   if (p === '/api/days' && req.method === 'GET') {
@@ -375,8 +489,11 @@ async function handleApi(req, res, url) {
     db.exec('BEGIN');
     try {
       q.photoAdd.run(id, date, itemId, at, by, rel, Date.now());
-      q.checkSet.run(date, itemId, at, by);
-      touchDay(date);
+      // En un día ya cerrado la foto se guarda como evidencia, pero no marca la tarea.
+      if (!isClosed(date)) {
+        q.checkSet.run(date, itemId, at, by);
+        touchDay(date);
+      }
       db.exec('COMMIT');
     } catch (e) { db.exec('ROLLBACK'); throw e; }
     return send(res, 201, { ok: true });

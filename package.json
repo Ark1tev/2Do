@@ -1,0 +1,10 @@
+{
+  "name": "cierre",
+  "private": true,
+  "description": "Checklist de cierre del local con fotos de evidencia",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "dev": "node --disable-warning=ExperimentalWarning tools/dev.js",
+    "test": "node --test"
+  }
+}

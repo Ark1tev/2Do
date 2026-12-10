@@ -1,6 +1,6 @@
 // Service worker: guarda la app para que abra sin conexión.
 // Sube VERSION cada vez que cambies algún archivo para que los móviles se actualicen.
-const VERSION = 'cierre-v2';
+const VERSION = 'cierre-v3';
 const FILES = [
   './',
   'index.html',
@@ -32,8 +32,11 @@ self.addEventListener('fetch', e => {
   e.respondWith(
     fetch(e.request)
       .then(res => {
-        const copy = res.clone();
-        caches.open(VERSION).then(c => c.put(e.request, copy));
+        // Solo se guardan respuestas buenas: un 404 o un 500 no debe sustituir a la copia.
+        if (res.ok) {
+          const copy = res.clone();
+          caches.open(VERSION).then(c => c.put(e.request, copy));
+        }
         return res;
       })
       .catch(() => caches.match(e.request, { ignoreSearch: true }).then(r => r || caches.match('index.html')))
